@@ -21,8 +21,10 @@ use std::sync::Arc;
 use std::sync::mpsc::RecvTimeoutError;
 use std::time::{Duration, Instant};
 #[cfg(feature = "rta")] use bytes::Bytes;
+use cc_pipe::manager::Manager;
 use clap::{Arg, Args, ArgAction, ArgMatches, FromArgMatches, Parser};
 use log::{error, info, warn};
+use rpki::repository::tal::TalUri;
 use rpki::resources::{Asn, Prefix};
 #[cfg(feature = "rta")] use rpki::repository::rta::Rta;
 use rpki::rtr::server::NotifySender;
@@ -254,8 +256,29 @@ impl Server {
         let mut http = runtime.spawn(http);
         let (sig_tx, sig_rx) = mpsc::channel();
         let (err_tx, mut err_rx) = oneshot::channel();
-
+        
         validation.ignite()?;
+
+        let (cc_pipe_message_tx,cc_pipe_message_rx) = mpsc::channel();
+        let history_cc_pipe = history.clone();
+        let notify_cc_pipe = notify.clone();
+        let tals:Vec<(String,String)> = validation.get_tals().iter().map(|tal|{
+            let mut https_uri = None;
+            let mut rsync_uri = None;
+            for uri in tal.uris(){
+                if let TalUri::Https(https) = uri {
+                    https_uri = Some(https.to_string())
+                }
+                if let TalUri::Rsync(rsync) = uri {
+                    rsync_uri = Some(rsync.to_string());
+                }
+            }
+            (https_uri.unwrap(),rsync_uri.unwrap())
+        }).collect();
+        thread::spawn(move || {
+            let manager = Manager::new(tals,true);
+            crate::cc_pipe_listener::listen_pipeline_command(cc_pipe_message_rx,manager,history_cc_pipe,notify_cc_pipe);
+        });
 
         let join = thread::spawn(move || {
             let mut can_retry = true;
@@ -271,6 +294,7 @@ impl Server {
                         match Self::process_once(
                             process.config(), &validation, &history,
                             &mut notify, exceptions,
+                            cc_pipe_message_tx.clone()
                         ) {
                             Ok(()) => {
                                 history.read().refresh_wait()
@@ -402,13 +426,16 @@ impl Server {
         history: &SharedHistory,
         notify: &mut NotifySender,
         exceptions: LocalExceptions,
+        cc_pipe_message_tx : mpsc::Sender<cc_pipe::messages::Message>,
     ) -> Result<(), RunFailed> {
-        info!("Starting a validation run.");
+        info!("Starting a validation run at timepoint: {}", chrono::Utc::now().timestamp_millis());
+        cc_pipe_message_tx.send(cc_pipe::messages::Message::ValidationRunStart).unwrap();
         history.mark_update_start();
-        let (report, metrics) = ValidationReport::process(engine, config)?;
-        let must_notify = history.update(
+        let (report, metrics) = ValidationReport::process(engine, config, Some(cc_pipe_message_tx.clone()))?;
+        let _must_notify = history.update(
             report, &exceptions, metrics,
         );
+        let must_notify = false;
         if log::max_level() >= log::Level::Info {
             info!("Validation completed.");
             let (metrics, serial) = {
@@ -427,6 +454,7 @@ impl Server {
             notify.notify();
         }
         history.mark_update_done();
+        info!("Validation run done at timepoint: {}", chrono::Utc::now().timestamp_millis());
         Ok(())
     }
 }
@@ -599,7 +627,7 @@ impl Vrps {
             let mut once = false;
 
             loop {
-                match ValidationReport::process(&engine, process.config()) {
+                match ValidationReport::process(&engine, process.config(),None) {
                     Ok(res) => break res,
                     Err(err) => {
                         if err.should_retry() {
@@ -869,7 +897,7 @@ impl Validate {
         engine.ignite()?;
         process.switch_logging(false, false)?;
         let (report, mut metrics) = ValidationReport::process(
-            &engine, process.config(),
+            &engine, process.config(),None
         )?;
         let snapshot = report.into_snapshot(
             &LocalExceptions::load(process.config(), false)?,
@@ -1108,7 +1136,7 @@ impl Update {
         engine.ignite()?;
         process.switch_logging(false, false)?;
         let (_, metrics) = ValidationReport::process(
-            &engine, process.config(),
+            &engine, process.config(),None
         )?;
         if self.complete && !metrics.rsync_complete() {
             Err(ExitError::IncompleteUpdate)

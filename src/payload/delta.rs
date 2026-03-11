@@ -34,7 +34,7 @@ pub struct PayloadDelta {
     serial: Serial,
 
     /// The delta for route origins.
-    origins: StandardDelta<RouteOrigin>,
+    pub origins: StandardDelta<RouteOrigin>,
 
     /// The delta for router keys.
     router_keys: StandardDelta<RouterKey>,
@@ -176,7 +176,7 @@ impl PayloadDelta {
 
 /// A delta for payload types where the value itself is also the key.
 #[derive(Clone, Debug)]
-struct StandardDelta<P> {
+pub struct StandardDelta<P> {
     /// The changed items.
     ///
     /// This list is ordered by payload.
@@ -328,7 +328,7 @@ impl<P: Clone + Ord> StandardDelta<P> {
 
 impl<P> StandardDelta<P> {
     /// Appends an item.
-    fn push(&mut self, (payload, action): (P, Action)) {
+    pub fn push(&mut self, (payload, action): (P, Action)) {
         match action {
             Action::Announce => self.announce_len += 1,
             Action::Withdraw => self.withdraw_len += 1,
@@ -351,6 +351,10 @@ impl<P> StandardDelta<P> {
     /// Returns an element of the delta.
     fn get(&self, idx: usize) -> Option<(&P, Action)> {
         self.items.get(idx).map(|item| (&item.0, item.1))
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (&P, Action)> + '_ {
+        self.items.iter().map(|item| (&item.0, item.1))
     }
 }
 

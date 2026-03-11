@@ -1,3 +1,6 @@
+use std::cell::RefCell;
+use std::net::IpAddr;
+use std::rc::Rc;
 /// Updating and processing of RPKI data.
 ///
 /// This module provides types and traits implementing validation of RPKI data
@@ -39,6 +42,7 @@ use rpki::repository::roa::{Roa, RouteOriginAttestation};
 use rpki::repository::sigobj::SignedObject;
 use rpki::repository::tal::{Tal, TalInfo, TalUri};
 use rpki::repository::x509::{Time, Validity};
+use rpki::rtr::payload::RouteOrigin;
 use rpki::uri;
 use crate::{collector, store, tals};
 use crate::config::{Config, FilterPolicy};
@@ -295,7 +299,8 @@ impl Engine {
     ///
     /// The method returns a [`Run`] that drives the validation run.
     pub fn start<P: ProcessRun>(
-        &self, processor: P
+        &self, processor: P,
+        cc_pipe_message_tx : Option<std::sync::mpsc::Sender<cc_pipe::messages::Message>>,
     ) -> Result<Run<P>, Failed> {
         info!("Using the following TALs:");
         for tal in &self.tals {
@@ -305,7 +310,8 @@ impl Engine {
             self,
             self.collector.as_ref().map(Collector::start),
             self.store.start(),
-            processor
+            processor,
+            cc_pipe_message_tx
         ))
     }
 
@@ -316,6 +322,10 @@ impl Engine {
             collector.dump(dir)?;
         }
         Ok(())
+    }
+
+    pub fn get_tals(&self) -> Vec<Tal>{
+        self.tals.clone()
     }
 }
 
@@ -349,6 +359,9 @@ pub struct Run<'a, P> {
 
     /// The metrics collected during the run.
     metrics: Metrics,
+
+    /// The sender of pipeline commands.
+    cc_pipe_message_tx: Option<std::sync::mpsc::Sender<cc_pipe::messages::Message>>,
 }
 
 impl<'a, P> Run<'a, P> {
@@ -358,12 +371,14 @@ impl<'a, P> Run<'a, P> {
         collector: Option<collector::Run<'a>>,
         store: store::Run<'a>,
         processor: P,
+        cc_pipe_message_tx : Option<std::sync::mpsc::Sender<cc_pipe::messages::Message>>,
     ) -> Self {
         Run {
             validation, collector, store, processor,
             had_err: AtomicBool::new(false),
             is_fatal: AtomicBool::new(false),
-            metrics: Default::default()
+            metrics: Default::default(),
+            cc_pipe_message_tx
         }
     }
 
@@ -556,14 +571,150 @@ impl<P: ProcessRun> Run<'_, P> {
         tasks: &SegQueue<Task<P::PubPoint>>,
         metrics: &mut RunMetrics,
     ) -> Result<(), Failed> {
+        let parent_rc_name = task.cert.uri().as_str();
+        let roas = Rc::new(RefCell::new(Vec::with_capacity(16)));
         let more_tasks = PubPoint::new(
-            self, &task.cert, task.processor, task.repository_index,
+            self, &task.cert, task.processor, task.repository_index,Rc::clone(&roas)
         ).and_then(|point| {
             point.process(metrics)
         }).map_err(|err| {
             self.run_failed(err);
             Failed
         })?;
+
+        self.cc_pipe_message_tx.as_ref().map(|sender| {
+            let current_ts = chrono::Utc::now().timestamp_millis();
+
+            let has_manifest = task.cert.cert().rpki_manifest().is_some();
+            let has_crl = task.cert.cert().crl_uri().is_some();
+            let roas_len = { roas.borrow().len() };
+            let mut rpki_objects = Vec::with_capacity(
+                (has_manifest as usize)
+                + (has_crl as usize)
+                + more_tasks.len()
+                + roas_len
+            );
+
+            if let Some(mft_name) = task.cert.cert().rpki_manifest(){
+                let mft_name =  mft_name.as_str();
+                let mft_obj = cc_pipe::messages::RpkiObject::Manifest(
+                    cc_pipe::messages::Manifest::new(
+                        parent_rc_name.to_string(),
+                        Vec::<String>::new(),
+                        mft_name.to_string(),
+                        current_ts,
+                    )
+                );
+                rpki_objects.push(mft_obj);
+            }else{
+                warn!("No manifest for {}", task.cert.uri());
+            }
+            if let Some(crl_name) = task.cert.cert().crl_uri(){
+                let crl_name = crl_name.as_str();
+                let crl_obj = cc_pipe::messages::RpkiObject::CRL(
+                    cc_pipe::messages::CRL::new(
+                        parent_rc_name.to_string(),
+                        Vec::<String>::new(),
+                        crl_name.to_string(),
+                        current_ts,
+                    )
+                );
+                rpki_objects.push(crl_obj);
+            }else{
+                warn!("No crl for {}", task.cert.uri());
+            }
+
+            for subtask in &more_tasks{
+                let cert = &subtask.cert;
+                let ca_name = cert.uri().as_str();
+                let v4_resources = cert.cert().v4_resources();
+                let v6_resources = cert.cert().v6_resources();
+
+                let v4_size = v4_resources.iter().count();
+                let v6_size = v6_resources.iter().count();
+                let mut ip_resources: Vec<cc_pipe::messages::IPResource> =
+                    Vec::with_capacity(v4_size + v6_size);
+
+                for resource in v4_resources.iter() {
+                    match resource {
+                        rpki::repository::resources::IpBlock::Prefix(prefix) => {
+                            let addr = IpAddr::V4(prefix.addr().into());
+                            ip_resources.push(
+                                cc_pipe::messages::IPResource::from_addr(
+                                    addr,
+                                    prefix.addr_len(),
+                                )
+                            );
+                        }
+                        rpki::repository::resources::IpBlock::Range(address_range) => {
+                            let start = IpAddr::V4(address_range.min().into());
+                            let end = IpAddr::V4(address_range.max().into());
+                            ip_resources.push(
+                                cc_pipe::messages::IPResource::from_range(start,end)
+                            );
+                        }
+                    }
+                }
+                for resource in v6_resources.iter() {
+                    match resource {
+                        rpki::repository::resources::IpBlock::Prefix(prefix) => {
+                            let addr = IpAddr::V6(prefix.addr().into());
+                            ip_resources.push(
+                                cc_pipe::messages::IPResource::from_addr(
+                                    addr,
+                                    prefix.addr_len(),
+                                )
+                            );
+                        }
+                        rpki::repository::resources::IpBlock::Range(address_range) => {
+                            let start = IpAddr::V6(address_range.min().into());
+                            let end = IpAddr::V6(address_range.max().into());
+                            ip_resources.push(
+                                cc_pipe::messages::IPResource::from_range(start,end)
+                            );
+                        }
+                    }
+                }
+
+                let rc = cc_pipe::messages::ResourceCert::new(
+                    parent_rc_name.to_string(),
+                    ca_name.to_string(),
+                    ip_resources,
+                    current_ts,
+                );
+                rpki_objects.push(cc_pipe::messages::RpkiObject::RC(rc));
+            }
+
+            let taken_roas = roas.take();
+            for (vrps, roa_name, ts) in taken_roas.into_iter() {
+                let mut vrp_vec: Vec<cc_pipe::messages::VRP> = Vec::with_capacity(vrps.len());
+                for vrp in vrps.into_iter() {
+                    let asn = vrp.asn;
+                    let prefix = vrp.prefix;
+                    let addr = prefix.addr();
+                    let prefix_len = prefix.prefix_len();
+                    let max_len = prefix.max_len().unwrap_or(prefix_len);
+                    vrp_vec.push(cc_pipe::messages::VRP::from_addr(
+                        addr,
+                        prefix_len,
+                        max_len,
+                        asn.into_u32(),
+                    ));
+                }
+                let roa = cc_pipe::messages::ROA::new(
+                    parent_rc_name.to_string(),
+                    roa_name,
+                    vrp_vec,
+                    ts,
+                );
+                rpki_objects.push(cc_pipe::messages::RpkiObject::ROA(roa));
+            }
+
+            sender.send(
+                cc_pipe::messages::Message::RCRPKIObjectsValidated((parent_rc_name.to_string(), rpki_objects))
+            ).unwrap();
+        });
+        
         for task in more_tasks {
             if self.had_err.load(Ordering::Relaxed) {
                 return Err(Failed)
@@ -611,6 +762,8 @@ struct PubPoint<'a, P: ProcessRun> {
     /// collected during object processing via `ValidPointManifest` so we can
     /// drop it if the point gets cancelled.
     metrics: PublicationMetrics,
+
+    roas: Rc<RefCell<Vec<(Vec<RouteOrigin>,String,i64)>>>,
 }
 
 impl<'a, P: ProcessRun> PubPoint<'a, P> {
@@ -620,10 +773,12 @@ impl<'a, P: ProcessRun> PubPoint<'a, P> {
         cert: &'a Arc<CaCert>,
         processor: P::PubPoint,
         repository_index: Option<usize>,
+        roas: Rc<RefCell<Vec<(Vec<RouteOrigin>,String,i64)>>>,
     ) -> Result<Self, RunFailed> {
         Ok(PubPoint {
             run, cert, processor, repository_index,
             metrics: Default::default(),
+            roas,
         })
     }
 
@@ -1432,6 +1587,12 @@ impl<'a, P: ProcessRun> PubPoint<'a, P> {
         ) {
             Ok((cert, route)) => {
                 manifest.metrics.valid_roas += 1;
+                let mut vrps = Vec::with_capacity(route.iter_origins().count());
+                for vrp in route.iter_origins(){
+                    vrps.push(vrp);
+                }
+                let current_ts = chrono::Utc::now().timestamp_millis();
+                self.roas.borrow_mut().push((vrps,uri.to_string(),current_ts));
                 self.processor.process_roa(uri, cert, route)?
             }
             Err(err) => {

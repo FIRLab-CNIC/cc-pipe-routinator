@@ -95,9 +95,10 @@ impl ValidationReport {
     /// Creates a new validation report by running the engine.
     pub fn process(
         engine: &Engine, config: &Config,
+        cc_pipe_message_tx : Option<std::sync::mpsc::Sender<cc_pipe::messages::Message>>,
     ) -> Result<(Self, Metrics), RunFailed> {
         let report = Self::new(config);
-        let mut run = engine.start(&report)?;
+        let mut run = engine.start(&report, cc_pipe_message_tx)?;
         run.process()?;
         run.cleanup()?;
         let metrics = run.done();

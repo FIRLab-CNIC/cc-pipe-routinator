@@ -21,7 +21,7 @@ use super::info::PayloadInfo;
 #[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct PayloadSnapshot {
     /// The route origins.
-    origins: PayloadCollection<RouteOrigin>,
+    pub origins: PayloadCollection<RouteOrigin>,
 
     /// The router keys,
     router_keys: PayloadCollection<RouterKey>,
@@ -53,7 +53,7 @@ impl Default for PayloadSnapshot {
 
 impl PayloadSnapshot {
     /// Creates a new snapshot from its parts.
-    pub(super) fn new(
+    pub fn new(
         origins: impl Iterator<Item = (RouteOrigin, PayloadInfo)>,
         router_keys: impl Iterator<Item = (RouterKey, PayloadInfo)>,
         aspas: impl Iterator<Item = (Aspa, PayloadInfo)>,
@@ -175,7 +175,7 @@ impl AsRef<PayloadSnapshot> for PayloadSnapshot {
 
 /// An ordered collection of payload.
 #[derive(Clone, Debug)]
-struct PayloadCollection<P> {
+pub struct PayloadCollection<P> {
     vec: Vec<(P, PayloadInfo)>,
 }
 

@@ -8,7 +8,6 @@ use std::collections::VecDeque;
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, SystemTime};
 use chrono::{DateTime, Utc};
-use log::info;
 use rpki::rtr::{Serial, State, Timing};
 use rpki::rtr::server::PayloadSource;
 use crate::config::{Config, FilterPolicy};
@@ -42,7 +41,7 @@ impl SharedHistory {
     ///
     /// This is private because access is only through dedicated update
     /// methods.
-    fn write(&self) -> impl ops::DerefMut<Target = PayloadHistory> + '_ {
+    pub fn write(&self) -> impl ops::DerefMut<Target = PayloadHistory> + '_ {
         self.0.write().expect("Payload history lock poisoned")
     }
 
@@ -59,43 +58,44 @@ impl SharedHistory {
         exceptions: &LocalExceptions,
         mut metrics: Metrics
     ) -> bool {
-        let snapshot = report.into_snapshot(
+        let _snapshot = report.into_snapshot(
             exceptions, &mut metrics,
         );
 
-        let (current, serial) = {
-            let read = self.read();
-            (read.current(), read.serial())
-        };
+        // let (current, serial) = {
+        //     let read = self.read();
+        //     (read.current(), read.serial())
+        // };
 
-        let delta = current.as_ref().and_then(|current| {
-            PayloadDelta::construct(current, &snapshot, serial)
-        });
+        // let delta = current.as_ref().and_then(|current| {
+        //     PayloadDelta::construct(current, &snapshot, serial)
+        // });
 
         let mut history = self.write();
         history.metrics = Some(metrics.into());
-        let res = if let Some(delta) = delta {
-            // Data has changed.
-            info!(
-                "Delta with {} announced and {} withdrawn items.",
-                delta.announce_len(),
-                delta.withdraw_len(),
-            );
-            history.push_delta(delta);
-            true
-        }
-        else if current.is_none() {
-            // This is the first snapshot ever.
-            true
-        }
-        else {
-            // Nothing has changed.
-            false
-        };
-        // Update the snapshot. The refresh time and object information may
-        // have changed.
-        history.current = Some(snapshot.into());
-        res
+        // let res = if let Some(delta) = delta {
+        //     // Data has changed.
+        //     info!(
+        //         "Delta with {} announced and {} withdrawn items.",
+        //         delta.announce_len(),
+        //         delta.withdraw_len(),
+        //     );
+        //     history.push_delta(delta);
+        //     true
+        // }
+        // else if current.is_none() {
+        //     // This is the first snapshot ever.
+        //     true
+        // }
+        // else {
+        //     // Nothing has changed.
+        //     false
+        // };
+        // // Update the snapshot. The refresh time and object information may
+        // // have changed.
+        // history.current = Some(snapshot.into());
+        // res
+        false
     }
 
     /// Marks the beginning of an update cycle.
@@ -194,7 +194,7 @@ impl PayloadSource for SharedHistory {
 #[derive(Clone, Debug)]
 pub struct PayloadHistory {
     /// The current full set of payload data.
-    current: Option<Arc<PayloadSnapshot>>,
+    pub current: Option<Arc<PayloadSnapshot>>,
 
     /// A queue with a number of deltas.
     ///
@@ -209,7 +209,7 @@ pub struct PayloadHistory {
     session: u64,
 
     /// The number of diffs to keep.
-    keep: usize,
+    _keep: usize,
 
     /// The time to wait between updates,
     refresh: Duration,
@@ -253,7 +253,7 @@ impl PayloadHistory {
                     .duration_since(SystemTime::UNIX_EPOCH).unwrap()
                     .as_secs()
             },
-            keep: config.history_size,
+            _keep: config.history_size,
             refresh: config.refresh,
             unsafe_vrps: config.unsafe_vrps,
             last_update_start: Utc::now(),
@@ -270,11 +270,26 @@ impl PayloadHistory {
     }
 
     /// Pushes a new delta to the history
-    fn push_delta(&mut self, delta: PayloadDelta) {
-        if self.deltas.len() == self.keep {
+    fn _push_delta(&mut self, delta: PayloadDelta) {
+        if self.deltas.len() == self._keep {
             let _ = self.deltas.pop_back();
         }
         self.deltas.push_front(Arc::new(delta))
+    }
+
+    pub fn push_delta_anyway(&mut self, delta: PayloadDelta) {
+        self.deltas.push_front(Arc::new(delta));
+    }
+
+    pub fn pop_until(&mut self, serial: Serial) {
+        while let Some(delta) = self.deltas.back() {
+            if delta.serial() <= serial {
+                self.deltas.pop_back();
+            }
+            else {
+                break;
+            }
+        }
     }
 
     /// Returns whether the history is already active.
